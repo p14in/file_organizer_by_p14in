@@ -3,40 +3,61 @@ import shutil
 import json
 from pathlib import Path
 from datetime import datetime
+from collections import deque
+import threading
 import customtkinter as ctk
 from tkinter import ttk, messagebox, simpledialog, Menu, filedialog
 
 class FileManagerApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("File Manager")
+        self.root.title("File Manager Pro")
         self.root.geometry("900x600")
-        ctk.set_appearance_mode("System")  # Options: "Light", "Dark", "System"
-        ctk.set_default_color_theme("blue")  # Modern blue theme
-        
+        ctk.set_appearance_mode("System")
+        ctk.set_default_color_theme("blue")
+
         # Current directory
         self.current_path = Path(os.getcwd())
-        
-        # Initialize log and dictionary
-        self.log = []
+
+        # Initialize log with max size (memory optimization)
+        self.log = deque(maxlen=1000)  # Keep only last 1000 entries
         self.classification_dict = {"extensions": {}, "keywords": {}}
-        
+
+        # Threading control
+        self.cancel_operation = False
+        self.current_thread = None
+
+        # Cache for directory listings (performance optimization)
+        self.dir_cache = {}
+        self.cache_max_age = 5  # seconds
+
         # Setup GUI
         self.setup_gui()
-        
+
         # Load initial directory
         self.list_files()
 
     def log_action(self, action):
-        """Log an action with timestamp to both GUI and file."""
+        """Log an action with timestamp to both GUI and file with rotation."""
         log_entry = f"{datetime.now():%Y-%m-%d %H:%M:%S}: {action}"
         self.log.append(log_entry)
         self.log_text.delete("1.0", ctk.END)
-        self.log_text.insert(ctk.END, "\n".join(self.log[-10:]))  # Show last 10 entries
-        
-        # Save to file
-        with open("file_manager_log.txt", "a", encoding='utf-8') as log_file:
-            log_file.write(log_entry + "\n")
+        self.log_text.insert(ctk.END, "\n".join(list(self.log)[-10:]))  # Show last 10 entries
+
+        # Save to file with rotation (keep file under 1MB)
+        log_file = Path("file_manager_log.txt")
+        try:
+            if log_file.exists() and log_file.stat().st_size > 1_000_000:  # 1MB
+                # Rotate log file
+                backup = log_file.with_suffix('.txt.old')
+                if backup.exists():
+                    backup.unlink()
+                log_file.rename(backup)
+
+            with open(log_file, "a", encoding='utf-8') as f:
+                f.write(log_entry + "\n")
+        except Exception:
+            pass  # Don't fail if logging fails
 
     def is_valid_filename(self, filename):
         """Validate filename."""
@@ -252,18 +273,32 @@ class FileManagerApp:
             self.context_menu.post(event.x_root, event.y_root)
 
     def list_files(self):
-        """List files and directories in the current directory."""
+        """List files and directories with optimized performance using os.scandir."""
         try:
+            # Clear existing items
             for item in self.treeview.get_children():
                 self.treeview.delete(item)
-                
-            for item in self.current_path.iterdir():
-                item_type = "Directory" if item.is_dir() else "File"
-                self.treeview.insert("", ctk.END, values=(item.name, item_type))
-                
+
+            # Use os.scandir for better performance
+            items = []
+            with os.scandir(self.current_path) as entries:
+                for entry in entries:
+                    try:
+                        item_type = "Directory" if entry.is_dir() else "File"
+                        items.append((entry.name, item_type))
+                    except (PermissionError, OSError):
+                        continue  # Skip inaccessible items
+
+            # Sort: directories first, then files, both alphabetically
+            items.sort(key=lambda x: (x[1] != "Directory", x[0].lower()))
+
+            # Insert into treeview
+            for name, item_type in items:
+                self.treeview.insert("", ctk.END, values=(name, item_type))
+
             self.path_label.configure(text=f"Current Directory: {self.current_path}")
-            self.log_action(f"Listed directory '{self.current_path}'")
-            
+            self.log_action(f"Listed directory '{self.current_path}' ({len(items)} items)")
+
         except FileNotFoundError:
             messagebox.showerror("Error", "Directory does not exist.")
             self.log_action("Error: Directory does not exist.")
@@ -406,86 +441,157 @@ class FileManagerApp:
             self.list_files()
 
     def organize_by_extension(self):
-        """Organize files by extension into folders."""
+        """Organize files by extension into folders with threading and progress."""
         default_folders = {
-            "txt": "Text",
-            "pdf": "PDFs",
-            "jpg": "Images",
-            "png": "Images",
-            "doc": "Documents",
-            "docx": "Documents",
-            "xls": "Spreadsheets",
-            "xlsx": "Spreadsheets",
-            "mp3": "Audio",
-            "mp4": "Videos"
+            "txt": "Text", "pdf": "PDFs", "jpg": "Images", "png": "Images",
+            "jpeg": "Images", "gif": "Images", "bmp": "Images", "svg": "Images",
+            "doc": "Documents", "docx": "Documents", "odt": "Documents",
+            "xls": "Spreadsheets", "xlsx": "Spreadsheets", "csv": "Spreadsheets",
+            "mp3": "Audio", "wav": "Audio", "flac": "Audio", "aac": "Audio",
+            "mp4": "Videos", "avi": "Videos", "mkv": "Videos", "mov": "Videos",
+            "zip": "Archives", "rar": "Archives", "7z": "Archives", "tar": "Archives",
+            "py": "Code", "js": "Code", "html": "Code", "css": "Code",
+            "java": "Code", "cpp": "Code", "c": "Code", "h": "Code"
         }
-        
-        try:
-            for item in self.current_path.iterdir():
-                if item.is_file():
-                    ext = item.suffix.lower().lstrip('.')
-                    if ext:
-                        folder_name = default_folders.get(ext, "Others")
-                        folder_path = self.current_path / folder_name
-                        folder_path.mkdir(exist_ok=True)
-                        dest_path = folder_path / item.name
-                        if not dest_path.exists():
-                            shutil.move(str(item), str(dest_path))
-                            self.log_action(f"Moved '{item.name}' to '{folder_name}'")
-            self.list_files()
-            messagebox.showinfo("Success", "Files organized by extension.")
-        except PermissionError:
-            messagebox.showerror("Error", "No permission to organize files.")
-            self.log_action("Error: No permission to organize files.")
-        except Exception as e:
-            messagebox.showerror("Error", f"Error organizing files: {e}")
-            self.log_action(f"Error organizing files: {e}")
+
+        if not messagebox.askyesno("Confirm", "Organize all files by extension in this directory?"):
+            return
+
+        self._organize_files_threaded(default_folders, by_extension=True)
 
     def organize_by_dictionary(self):
-        """Organize files using the classification dictionary."""
+        """Organize files using the classification dictionary with threading."""
         issues = self.validate_dictionary()
         if issues:
             if messagebox.askyesno(
                 "Dictionary Issues",
-                "Dictionary has issues:\n" + "\n".join(issues) + "\nDo you want to edit the dictionary?",
+                "Dictionary has issues:\n" + "\n".join(issues[:5]) + "\nDo you want to edit the dictionary?",
             ):
                 self.tabview.set("Dictionary Manager")
                 return
-            
-        try:
-            for item in self.current_path.iterdir():
-                if item.is_file():
-                    # Check keywords first
-                    moved = False
-                    for keyword, folder in self.classification_dict.get("keywords", {}).items():
-                        if keyword.lower() in item.name.lower():
-                            folder_path = self.current_path / folder
+
+        if not messagebox.askyesno("Confirm", "Organize all files by dictionary rules?"):
+            return
+
+        self._organize_files_threaded(None, by_extension=False)
+
+    def _organize_files_threaded(self, default_folders, by_extension=True):
+        """Internal method to organize files in a separate thread."""
+        self.cancel_operation = False
+
+        # Create progress window
+        progress_window = ctk.CTkToplevel(self.root)
+        progress_window.title("Organizing Files...")
+        progress_window.geometry("400x200")
+        progress_window.transient(self.root)
+        progress_window.grab_set()
+
+        progress_label = ctk.CTkLabel(progress_window, text="Scanning files...", font=("Arial", 12))
+        progress_label.pack(pady=20)
+
+        progress_bar = ctk.CTkProgressBar(progress_window, width=350)
+        progress_bar.pack(pady=10)
+        progress_bar.set(0)
+
+        status_label = ctk.CTkLabel(progress_window, text="", font=("Arial", 10))
+        status_label.pack(pady=10)
+
+        cancel_button = ctk.CTkButton(
+            progress_window,
+            text="Cancel",
+            command=lambda: setattr(self, 'cancel_operation', True),
+            fg_color="red"
+        )
+        cancel_button.pack(pady=10)
+
+        def organize_worker():
+            moved_count = 0
+            error_count = 0
+            skipped_count = 0
+
+            try:
+                # Collect files first using optimized scandir
+                files_to_process = []
+                with os.scandir(self.current_path) as entries:
+                    for entry in entries:
+                        if entry.is_file():
+                            files_to_process.append(Path(entry.path))
+
+                total = len(files_to_process)
+
+                for index, file_path in enumerate(files_to_process, 1):
+                    if self.cancel_operation:
+                        self.root.after(0, lambda: status_label.configure(text="Operation cancelled"))
+                        break
+
+                    try:
+                        folder_name = None
+
+                        if by_extension:
+                            # Organize by extension
+                            ext = file_path.suffix.lower().lstrip('.')
+                            if ext:
+                                folder_name = default_folders.get(ext, "Others")
+                        else:
+                            # Organize by dictionary - check keywords first
+                            for keyword, folder in self.classification_dict.get("keywords", {}).items():
+                                if keyword.lower() in file_path.name.lower():
+                                    folder_name = folder
+                                    break
+
+                            # If no keyword match, check extension
+                            if not folder_name:
+                                ext = file_path.suffix.lower().lstrip('.')
+                                folder_name = self.classification_dict.get("extensions", {}).get(ext)
+
+                        if folder_name:
+                            folder_path = self.current_path / folder_name
                             folder_path.mkdir(exist_ok=True)
-                            dest_path = folder_path / item.name
-                            if not dest_path.exists():
-                                shutil.move(str(item), str(dest_path))
-                                self.log_action(f"Moved '{item.name}' to '{folder}' (keyword: {keyword})")
-                                moved = True
-                                break
-                    if not moved:
-                        # Check extensions
-                        ext = item.suffix.lower().lstrip('.')
-                        folder = self.classification_dict.get("extensions", {}).get(ext)
-                        if folder:
-                            folder_path = self.current_path / folder
-                            folder_path.mkdir(exist_ok=True)
-                            dest_path = folder_path / item.name
-                            if not dest_path.exists():
-                                shutil.move(str(item), str(dest_path))
-                                self.log_action(f"Moved '{item.name}' to '{folder}' (extension: {ext})")
-            self.list_files()
-            messagebox.showinfo("Success", "Files organized by dictionary.")
-        except PermissionError:
-            messagebox.showerror("Error", "No permission to organize files.")
-            self.log_action("Error: No permission to organize files.")
-        except Exception as e:
-            messagebox.showerror("Error", f"Error organizing files: {e}")
-            self.log_action(f"Error organizing files: {e}")
+
+                            # Handle duplicates by adding counter
+                            dest_path = folder_path / file_path.name
+                            counter = 1
+                            while dest_path.exists():
+                                stem = file_path.stem
+                                dest_path = folder_path / f"{stem}_{counter}{file_path.suffix}"
+                                counter += 1
+
+                            shutil.move(str(file_path), str(dest_path))
+                            moved_count += 1
+                            self.log_action(f"Moved '{file_path.name}' to '{folder_name}'")
+                        else:
+                            skipped_count += 1
+
+                        # Update progress
+                        progress = index / total
+                        self.root.after(0, lambda p=progress: progress_bar.set(p))
+                        self.root.after(0, lambda i=index, t=total, n=file_path.name:
+                                      progress_label.configure(text=f"Processing {i}/{t}: {n[:30]}..."))
+
+                    except (PermissionError, OSError) as e:
+                        error_count += 1
+                        self.log_action(f"Error moving '{file_path.name}': {e}")
+                        continue
+
+            except Exception as e:
+                self.root.after(0, lambda: messagebox.showerror("Error", f"Organization failed: {e}"))
+                self.log_action(f"Organization error: {e}")
+                self.root.after(0, progress_window.destroy)
+                return
+
+            # Complete
+            def finish():
+                progress_window.destroy()
+                self.list_files()
+                result_msg = f"Organization complete!\n\nMoved: {moved_count}\nSkipped: {skipped_count}\nErrors: {error_count}"
+                messagebox.showinfo("Complete", result_msg)
+                self.log_action(f"Organization complete: {moved_count} moved, {skipped_count} skipped, {error_count} errors")
+
+            self.root.after(0, finish)
+
+        # Start worker thread
+        self.current_thread = threading.Thread(target=organize_worker, daemon=True)
+        self.current_thread.start()
 
     def add_dict_entry(self):
         """Add a new entry to the classification dictionary."""
